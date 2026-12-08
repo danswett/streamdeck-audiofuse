@@ -18,8 +18,11 @@ const INSTALL_ROOTS = [
 
 const GUI_NAME = "AudioFuse Control Center.exe";
 
-/** Long enough for Control Center to start, arm the API and quit again. */
-const RUN_TIMEOUT_MS = 120_000;
+/**
+ * Long enough to settle the agent, arm the API and close Control Center, and
+ * to do all of it a second time if the agent comes up spinning.
+ */
+const RUN_TIMEOUT_MS = 240_000;
 
 /** Nothing is gained by launching Control Center over and over. */
 const COOLDOWN_MS = 5 * 60_000;
@@ -144,50 +147,90 @@ if (Test-Api) { exit 0 }
 
 Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;namespace Af{public static class Win{[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int n);[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}}'
 
-# Control Center signals the agent rather than starting one, so the agent has
-# to be up first. At logon the Startup shortcut normally sees to that.
-if (-not (Get-Process AudioFuseControlCenterAgent -ErrorAction SilentlyContinue)) {
-    Start-Process $agent -WorkingDirectory $root
-    Start-Sleep -Seconds 5
+$agentName = 'AudioFuseControlCenterAgent'
+
+# The agent leaves enabled: true behind if it is killed or the machine goes
+# down without it shutting down cleanly, and an agent that starts with the flag
+# set quits within a second. Clear it while no agent is running to read it.
+function Reset-StaleFlag {
+    if (Get-Process $agentName -ErrorAction SilentlyContinue) { return }
+    try {
+        $c = Get-Content $cfg -Raw | ConvertFrom-Json
+        if ($c.enabled) { $c.enabled = $false; $c | ConvertTo-Json | Set-Content $cfg -Encoding ascii }
+    } catch { }
 }
 
-$proc = Start-Process $gui -WorkingDirectory $root -PassThru
-$hwnd = [IntPtr]::Zero
-$deadline = (Get-Date).AddSeconds(45)
-$up = $false
-while ((Get-Date) -lt $deadline) {
+# Control Center must only open once the agent has been up for a few seconds.
+# Opened sooner - or with no agent at all, when it starts one itself - it arms
+# the API but leaves a thread in the agent spinning a whole core until the agent
+# is restarted, and on a busy USB controller that is audible as crackling.
+function Start-AgentSettled {
+    for ($i = 0; $i -lt 4; $i++) {
+        $a = Get-Process $agentName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($a -and ((Get-Date) - $a.StartTime).TotalSeconds -ge 5) { return $true }
+        if (-not $a) { Reset-StaleFlag; Start-Process $agent -WorkingDirectory $root }
+        Start-Sleep -Seconds 6
+    }
+    return $false
+}
+
+function Get-AgentLoad {
+    $a = Get-Process $agentName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $a) { return 0 }
+    $c = $a.TotalProcessorTime.TotalSeconds
+    Start-Sleep -Seconds 3
+    $a.Refresh()
+    return ($a.TotalProcessorTime.TotalSeconds - $c) / 3
+}
+
+function Invoke-Arm {
+    $proc = Start-Process $gui -WorkingDirectory $root -PassThru
+    $hwnd = [IntPtr]::Zero
+    $deadline = (Get-Date).AddSeconds(45)
+    while ((Get-Date) -lt $deadline) {
+        foreach ($g in @(Get-Process 'AudioFuse Control Center' -ErrorAction SilentlyContinue)) {
+            $g.Refresh()
+            if ($g.MainWindowHandle -ne [IntPtr]::Zero) {
+                # Remember it: hiding a window zeroes MainWindowHandle, and the
+                # handle is the only way back to it afterwards.
+                $hwnd = $g.MainWindowHandle
+                [void][Af.Win]::ShowWindow($hwnd, 0)
+            }
+        }
+        if (Test-Api) { break }
+        Start-Sleep -Milliseconds 500
+    }
+
+    # The API is armed within a second or two of launch, long before Control
+    # Center has finished starting; a WM_CLOSE sent that early is dropped and
+    # the window would be left behind.
+    try { [void]$proc.WaitForInputIdle(15000) } catch { }
+    Start-Sleep -Seconds 2
+
     foreach ($g in @(Get-Process 'AudioFuse Control Center' -ErrorAction SilentlyContinue)) {
         $g.Refresh()
-        if ($g.MainWindowHandle -ne [IntPtr]::Zero) {
-            # Remember it: hiding a window zeroes MainWindowHandle, and the
-            # handle is the only way back to it afterwards.
-            $hwnd = $g.MainWindowHandle
-            [void][Af.Win]::ShowWindow($hwnd, 0)
-        }
+        if ($g.MainWindowHandle -ne [IntPtr]::Zero) { $hwnd = $g.MainWindowHandle }
+        [void][Af.Win]::ShowWindow($hwnd, 0)
     }
-    if (Test-Api) { $up = $true; break }
-    Start-Sleep -Milliseconds 500
+    if ($hwnd -ne [IntPtr]::Zero) {
+        # WM_CLOSE still reaches a hidden window, so Control Center exits
+        # cleanly and saves its preferences rather than being killed.
+        [void][Af.Win]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    foreach ($g in @(Get-Process 'AudioFuse Control Center' -ErrorAction SilentlyContinue)) { [void]$g.WaitForExit(15000) }
+    foreach ($g in @(Get-Process 'AudioFuse Control Center' -ErrorAction SilentlyContinue)) { Stop-Process -Id $g.Id -Force }
 }
 
-# The API is armed within a second or two of launch, long before Control Center
-# has finished starting; a WM_CLOSE sent that early is dropped and the window
-# would be left behind.
-try { [void]$proc.WaitForInputIdle(15000) } catch { }
-Start-Sleep -Seconds 2
+if (-not (Start-AgentSettled)) { exit 1 }
+Invoke-Arm
 
-foreach ($g in @(Get-Process 'AudioFuse Control Center' -ErrorAction SilentlyContinue)) {
-    $g.Refresh()
-    if ($g.MainWindowHandle -ne [IntPtr]::Zero) { $hwnd = $g.MainWindowHandle }
-    [void][Af.Win]::ShowWindow($hwnd, 0)
+# Belt and braces: if the agent is spinning anyway, restart it cleanly and arm
+# once more, which has always cleared it.
+if ((Test-Api) -and (Get-AgentLoad) -gt 0.5) {
+    foreach ($a in @(Get-Process $agentName -ErrorAction SilentlyContinue)) { Stop-Process -Id $a.Id -Force }
+    Start-Sleep -Seconds 2
+    if (Start-AgentSettled) { Invoke-Arm }
 }
-if ($hwnd -ne [IntPtr]::Zero) {
-    # WM_CLOSE still reaches a hidden window, so Control Center exits cleanly
-    # and saves its preferences rather than being killed.
-    [void][Af.Win]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-}
-foreach ($g in @(Get-Process 'AudioFuse Control Center' -ErrorAction SilentlyContinue)) { [void]$g.WaitForExit(15000) }
-foreach ($g in @(Get-Process 'AudioFuse Control Center' -ErrorAction SilentlyContinue)) { Stop-Process -Id $g.Id -Force }
-
 if (Test-Api) { exit 0 } else { exit 1 }
 `;
 }

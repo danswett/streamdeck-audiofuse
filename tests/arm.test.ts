@@ -62,6 +62,26 @@ describe("ControlCenterArmer", () => {
 	});
 
 	/**
+	 * Opening Control Center before the agent has settled - or with no agent
+	 * running, when it starts its own - leaves the agent spinning a core and
+	 * crackling USB audio until it is restarted. The GUI must only be launched
+	 * after the agent has been confirmed up, and a stale enabled flag, which
+	 * makes a starting agent quit at once, must be cleared first.
+	 */
+	it("only opens Control Center once the agent has settled", async () => {
+		const run = vi.fn().mockResolvedValue(undefined);
+		await armerOn(run).arm();
+
+		const encoded = /-EncodedCommand (\S+)$/.exec(run.mock.calls[0]![0] as string)![1]!;
+		const script = Buffer.from(encoded, "base64").toString("utf16le");
+		const firstArm = script.indexOf("\nInvoke-Arm");
+		expect(script.indexOf("if (-not (Start-AgentSettled)) { exit 1 }")).toBeGreaterThan(-1);
+		expect(script.indexOf("if (-not (Start-AgentSettled)) { exit 1 }")).toBeLessThan(firstArm);
+		expect(script).toMatch(/StartTime\)\.TotalSeconds -ge 5/);
+		expect(script).toMatch(/Reset-StaleFlag; Start-Process \$agent/);
+	});
+
+	/**
 	 * Discovery ticks every few seconds. Without a cooldown, a machine with no
 	 * AudioFuse attached would relaunch Control Center forever.
 	 */
